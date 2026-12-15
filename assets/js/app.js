@@ -9,6 +9,10 @@
   // Identifiant de mesure Google Analytics 4 (flux Web ipoolgofrance.fr).
   // Le script Google n'est chargé qu'après un clic sur « Accepter » dans le bandeau cookies.
   var GA_MEASUREMENT_ID = 'G-N6JFV15RL5';
+  // Conteneur Google Tag Manager (compte GIGIFRANCE EUROPE) : il porte la balise Google de GA_MEASUREMENT_ID
+  // (plan de mesure commun aux sites du patron). Même ID dans la balise meta google-tag-manager des pages.
+  var GTM_ID = 'GTM-TR6H9VH3';
+  var MARKET = 'EU';
 
   var catalog = window.IPOOLGO;
   var KEYS = {
@@ -99,11 +103,12 @@
     analyticsLoaded = true;
     window['ga-disable-' + GA_MEASUREMENT_ID] = false;
     window.dataLayer = window.dataLayer || [];
-    gtag('js', new Date());
-    gtag('config', GA_MEASUREMENT_ID, { cookie_expires: 395 * 24 * 60 * 60 });
+    // GTM charge la balise Google (page_view, market, cookies 13 mois) : pas de configuration gtag ici, sinon doublon.
+    window.dataLayer.push({ market: MARKET });
+    window.dataLayer.push({ 'gtm.start': new Date().getTime(), event: 'gtm.js' });
     var script = document.createElement('script');
     script.async = true;
-    script.src = 'https://www.googletagmanager.com/gtag/js?id=' + encodeURIComponent(GA_MEASUREMENT_ID);
+    script.src = 'https://www.googletagmanager.com/gtm.js?id=' + encodeURIComponent(GTM_ID);
     document.head.appendChild(script);
   }
 
@@ -123,7 +128,10 @@
 
   function track(name, params) {
     if (!analyticsLoaded || !hasConsent()) return;
-    gtag('event', name, params);
+    // send_to + market : sans send_to, la balise Google chargée par GTM ignore l'événement.
+    var data = { send_to: GA_MEASUREMENT_ID, market: MARKET };
+    Object.keys(params || {}).forEach(function (key) { data[key] = params[key]; });
+    gtag('event', name, data);
   }
 
   function initCookies() {

@@ -548,7 +548,13 @@ test('Google Analytics : rien dans le HTML, chargement conditionné au consentem
 
   const app = read('assets/js/app.js');
   assert.match(app, /var GA_MEASUREMENT_ID = 'G-[A-Z0-9]{6,}';/);
-  assert.equal(all(app, /googletagmanager\.com/).length, 1, 'un seul point de chargement de gtag.js');
+  assert.equal(all(app, /googletagmanager\.com/).length, 1, 'un seul point de chargement de Google Tag Manager');
+  const gtm = /var GTM_ID = '(GTM-[A-Z0-9]{6,})';/.exec(app);
+  assert.ok(gtm, 'GTM_ID dans app.js');
+  assert.ok(!/gtag\('config'/.test(app), 'pas de gtag config : la balise Google est dans GTM (sinon doublon de page_view)');
+  ALL_HTML.filter((file) => /app\.js/.test(html[file])).forEach((file) => {
+    assert.match(html[file], new RegExp(`<meta name="google-tag-manager" content="${gtm[1]}">`), `${file} : ID GTM dans le HTML`);
+  });
   assert.match(app, /begin_checkout/);
   assert.match(app, /localStorage/);
 });
