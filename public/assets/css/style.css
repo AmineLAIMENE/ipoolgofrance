@@ -2711,8 +2711,13 @@ strong {
   white-space: nowrap;
 }
 
-.admin__statut--payee {
+.admin__statut--payee,
+.admin__statut--remboursee_partiel {
   color: #1d6b3a;
+}
+
+.admin__statut--contestee {
+  color: #a3261c;
 }
 
 .admin__statut--en_attente {

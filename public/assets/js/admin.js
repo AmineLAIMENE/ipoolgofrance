@@ -2,9 +2,15 @@
 (function () {
   'use strict';
 
-  var API = '/.netlify/functions/admin-orders';
+  var API = '/api/admin-orders';
   var KEY = 'ipoolgo.admin';
-  var STATUS = { payee: 'Payée', en_attente: 'En attente', remboursee: 'Remboursée' };
+  var STATUS = {
+    payee: 'Payée',
+    en_attente: 'En attente',
+    remboursee_partiel: 'Payée, remboursée en partie',
+    remboursee: 'Remboursée',
+    contestee: 'Contestée'
+  };
   var MODE = { livraison: 'Livraison', retrait: 'Retrait au dépôt' };
 
   var loginForm = document.querySelector('[data-admin-connexion]');
@@ -62,8 +68,9 @@
 
   function render(orders, truncated) {
     rows.textContent = '';
-    var paid = orders.filter(function (order) { return order.statut === 'payee'; });
-    var total = paid.reduce(function (sum, order) { return sum + Number(order.montant); }, 0);
+    var paid = orders.filter(function (order) { return order.statut === 'payee' || order.statut === 'remboursee_partiel'; });
+    // Montant net : un remboursement partiel est déduit.
+    var total = paid.reduce(function (sum, order) { return sum + Number(order.montant) - Number(order.rembourse || 0); }, 0);
     summary.textContent = orders.length
       ? orders.length + ' commande' + (orders.length > 1 ? 's' : '') + ', dont ' + paid.length + ' payée' + (paid.length > 1 ? 's' : '') +
         ' pour ' + euros.format(total) + '.' + (truncated ? ' Seules les plus récentes sont affichées.' : '')
@@ -73,7 +80,7 @@
       var c = order.client;
       var tr = document.createElement('tr');
       cell(tr, [dateFormat.format(new Date(order.date))]);
-      cell(tr, [order.reference], 'admin__reference');
+      cell(tr, [order.reference, order.doublon && 'Double paiement possible (voir ' + order.doublon + ')'], 'admin__reference');
       cell(tr, [
         (c.prenom + ' ' + c.nom).trim(),
         c.email && { href: 'mailto:' + c.email, text: c.email },
@@ -82,7 +89,10 @@
         (c.codePostal + ' ' + c.ville).trim()
       ]);
       cell(tr, [order.produit, MODE[order.remise] || order.remise]);
-      cell(tr, [euros.format(Number(order.montant))], 'admin__montant');
+      cell(tr, [
+        euros.format(Number(order.montant)),
+        Number(order.rembourse) > 0 && 'dont ' + euros.format(Number(order.rembourse)) + ' remboursés'
+      ], 'admin__montant');
       var status = cell(tr, [STATUS[order.statut] || order.statut]);
       status.className = 'admin__statut admin__statut--' + order.statut;
       rows.appendChild(tr);
@@ -102,6 +112,7 @@
             showError(loginError, data.message || 'Session expirée, reconnectez-vous.');
             return;
           }
+          if (response.status === 429) throw new Error('Trop de demandes. Patientez une minute puis réessayez.');
           if (!response.ok) throw new Error(data.message || 'Chargement impossible.');
           render(data.commandes || [], data.tronque);
         });
@@ -125,6 +136,7 @@
     })
       .then(function (response) {
         return response.json().catch(function () { return {}; }).then(function (data) {
+          if (response.status === 429) throw new Error('Trop de tentatives. Patientez une minute puis réessayez.');
           if (!response.ok || !data.jeton) throw new Error(data.message || 'Connexion impossible.');
           setToken(data.jeton);
           loginForm.motDePasse.value = '';

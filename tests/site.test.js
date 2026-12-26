@@ -325,6 +325,9 @@ test('les pages, llms.txt et le flux sont synchronisés avec le catalogue', () =
   PAGES.forEach((file) => {
     assert.equal(sync.syncHtml(html[file]), html[file], `${file} désynchronisé : lancez npm run sync`);
   });
+  ALL_HTML.concat('admin.html').forEach((file) => {
+    assert.equal(sync.syncAssets(read(file)), read(file), `${file} : version des scripts et styles périmée, lancez npm run sync`);
+  });
   assert.equal(sync.syncRegions(read('llms.txt')), read('llms.txt'), 'llms.txt désynchronisé');
   assert.equal(sync.renderFeed(), read('google-shopping.xml'), 'google-shopping.xml désynchronisé');
 });
@@ -528,7 +531,7 @@ test('compatibles avec la CSP : ni script en ligne, ni attribut style, ni gestio
     const source = html[file];
     all(source, /<script\b([^>]*)>([\s\S]*?)<\/script>/).forEach((m) => {
       if (/type="application\/ld\+json"/.test(m[1])) return;
-      assert.match(m[1], /\ssrc="\/assets\/js\/[a-z-]+\.js"/, `${file} : script externe inattendu`);
+      assert.match(m[1], /\ssrc="\/assets\/js\/[a-z-]+\.js\?v=[0-9a-f]{10}"/, `${file} : script externe inattendu`);
       assert.equal(m[2].trim(), '', `${file} : script en ligne`);
     });
     assert.ok(!/<style\b/.test(source), `${file} : balise <style>`);
@@ -608,11 +611,11 @@ test('dépôt 100 % vanilla : aucune dépendance npm, aucun outil de build ou de
   assert.deepEqual(Object.keys(pkg.devDependencies || {}), []);
   const files = repoFiles();
   assert.ok(!files.some((file) => /package-lock\.json|yarn\.lock|pnpm-lock/.test(file)), 'aucun fichier de verrouillage');
-  files.filter((file) => /\.(js|json|toml)$/.test(file) && !file.startsWith('tests/')).forEach((file) => {
+  files.filter((file) => /\.(m?js|json|toml)$/.test(file) && !file.startsWith('tests/')).forEach((file) => {
     assert.ok(!/playwright|puppeteer|scrapling|cheerio/i.test(read(file)), `${file} : reste d'outil de scraping ou de test navigateur`);
   });
-  files.filter((file) => file.endsWith('.js')).forEach((file) => {
-    all(read(file), /require\(['"]([^'"]+)['"]\)/).forEach((m) => {
+  files.filter((file) => /\.m?js$/.test(file)).forEach((file) => {
+    all(read(file), /(?:require\(|^import .* from )['"]([^'"]+)['"]/).forEach((m) => {
       assert.ok(m[1].startsWith('.') || m[1].startsWith('node:') || builtinModules.includes(m[1].replace(/^node:/, '')), `${file} : dépendance externe ${m[1]}`);
     });
   });
@@ -640,7 +643,7 @@ test('netlify.toml : redirections 301 du .com vers le .fr, en-têtes de sécurit
 });
 
 test('typographie : pas d\'espace insécable littérale dans le JavaScript, pas de tiret cadratin dans les pages', () => {
-  repoFiles().filter((file) => file.endsWith('.js')).forEach((file) => {
+  repoFiles().filter((file) => /\.m?js$/.test(file)).forEach((file) => {
     assert.ok(!/[\u00a0\u202f]/.test(read(file)), `${file} : espace insécable littérale (utilisez \\u00a0 ou \\u202f)`);
   });
   ALL_HTML.forEach((file) => {
@@ -694,7 +697,7 @@ test('administration : page noindex, hors sitemap, sans analytics ni script en l
   const source = read('admin.html');
   assert.match(source, /<meta name="robots" content="noindex, nofollow">/);
   assert.ok(!/app\.js|googletagmanager|gtag/.test(source), 'pas de Google Analytics ni de bandeau cookies');
-  assert.ok(!/<script\b(?![^>]*\ssrc="\/assets\/js\/admin\.js")[^>]*>/.test(source), 'seul admin.js est chargé');
+  assert.ok(!/<script\b(?![^>]*\ssrc="\/assets\/js\/admin\.js\?v=[0-9a-f]{10}")[^>]*>/.test(source), 'seul admin.js est chargé');
   assert.ok(!/<style\b|\sstyle="|\son[a-z]+="/.test(source), 'compatible CSP');
   assert.ok(!read('sitemap.xml').includes('admin'), 'absente du sitemap');
   const toml = read('netlify.toml');

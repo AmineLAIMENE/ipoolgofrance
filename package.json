@@ -5,7 +5,7 @@
   "description": "Site statique iPoolGo France (SAS Virage) : HTML, CSS et JavaScript sans dépendance, paiement Stripe et e-mails Brevo via Netlify Functions.",
   "license": "UNLICENSED",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
     "test": "node --test",

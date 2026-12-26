@@ -1,15 +1,15 @@
 'use strict';
 
-// Outils communs aux trois fonctions. Les clés ne sont lues que dans
+// Outils communs aux fonctions. Les clés ne sont lues que dans
 // process.env (variables d'environnement Netlify), jamais renvoyées ni journalisées.
 
 const STRIPE_API = 'https://api.stripe.com/v1';
 const BREVO_API = 'https://api.brevo.com/v3/smtp/email';
 const DEFAULT_SITE_URL = require('../../public/assets/js/catalog.js').SITE_URL;
 const ORDER_SOURCE = 'ipoolgofrance.fr';
-// Le webhook enchaîne trois appels (Stripe, Brevo, Stripe) : ils doivent tenir
-// dans les 10 secondes accordées à une fonction Netlify.
 const TIMEOUT_MS = 3000;
+// Brevo met parfois plus longtemps à accepter un envoi : couper trop tôt laisse un doute sur l'envoi.
+const EMAIL_TIMEOUT_MS = 5000;
 
 // Identifiant d'une session Stripe Checkout (cs_live_... ou cs_test_...).
 const PAYMENT_ID = /^cs_(live|test)_[A-Za-z0-9]{10,200}$/;
@@ -48,6 +48,9 @@ function isPaymentId(value) {
   return typeof value === 'string' && PAYMENT_ID.test(value);
 }
 
+// Adresse e-mail en ASCII : Stripe et Brevo refusent les accents. Même règle que dans assets/js/app.js.
+const EMAIL = /^[a-z0-9!#$%&*+\/=?^_`{|}~-]+(\.[a-z0-9!#$%&*+\/=?^_`{|}~-]+)*@([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/i;
+
 // Requêtes du site lui-même, de ses aperçus Netlify ou d'un `netlify dev` local.
 // Un navigateur joint toujours l'en-tête Origin à un POST : son absence est refusée.
 function isAllowedOrigin(origin) {
@@ -60,10 +63,11 @@ function isAllowedOrigin(origin) {
 }
 
 class ApiError extends Error {
-  constructor(service, status, detail) {
+  constructor(service, status, detail, code) {
     super(`${service} a répondu ${status}${detail ? ` : ${detail}` : ''}`);
     this.service = service;
     this.status = status;
+    this.code = code || '';
   }
 }
 
@@ -80,7 +84,7 @@ function formEncode(params, prefix, out) {
   return pairs;
 }
 
-async function stripe(method, path, params) {
+async function stripe(method, path, params, idempotencyKey) {
   const key = process.env.STRIPE_SECRET_KEY;
   if (!key) throw new ApiError('Stripe', 0, 'variable STRIPE_SECRET_KEY absente');
 
@@ -88,7 +92,8 @@ async function stripe(method, path, params) {
     method,
     headers: Object.assign(
       { Authorization: `Bearer ${key}`, Accept: 'application/json' },
-      params ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}
+      params ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {},
+      idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}
     ),
     body: params ? formEncode(params).toString() : undefined,
     signal: AbortSignal.timeout(TIMEOUT_MS)
@@ -97,7 +102,7 @@ async function stripe(method, path, params) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = data.error || {};
-    throw new ApiError('Stripe', response.status, [error.code, error.message].filter(Boolean).join(' - '));
+    throw new ApiError('Stripe', response.status, [error.code, error.message].filter(Boolean).join(' - '), error.type);
   }
   return data;
 }
@@ -116,16 +121,21 @@ function toPayment(session) {
 
   const intent = session.payment_intent && typeof session.payment_intent === 'object' ? session.payment_intent : null;
   const charge = intent && intent.latest_charge && typeof intent.latest_charge === 'object' ? intent.latest_charge : null;
+  const total = Number(session.amount_total || 0);
+  const refundedCents = Number((charge && charge.amount_refunded) || 0);
   return {
     id: session.id,
     status,
     amount: {
       currency: String(session.currency || '').toUpperCase(),
-      value: (Number(session.amount_total || 0) / 100).toFixed(2)
+      value: (total / 100).toFixed(2)
     },
     metadata: Object.assign({}, session.metadata || {}, (intent && intent.metadata) || {}),
     intentId: intent ? intent.id : null,
-    refunded: Boolean(charge && (charge.amount_refunded > 0 || charge.disputed))
+    // Remboursement total seulement : un geste commercial partiel laisse la commande valable.
+    refunded: refundedCents > 0 && refundedCents >= total,
+    refundedAmount: (refundedCents / 100).toFixed(2),
+    disputed: Boolean(charge && charge.disputed)
   };
 }
 
@@ -137,12 +147,12 @@ async function sendEmail(message) {
     method: 'POST',
     headers: { 'api-key': key, 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify(message),
-    signal: AbortSignal.timeout(TIMEOUT_MS)
+    signal: AbortSignal.timeout(EMAIL_TIMEOUT_MS)
   });
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new ApiError('Brevo', response.status, [data.code, data.message].filter(Boolean).join(' - '));
+    throw new ApiError('Brevo', response.status, [data.code, data.message].filter(Boolean).join(' - '), data.code);
   }
   return data;
 }
@@ -158,6 +168,7 @@ function escapeHtml(value) {
 
 module.exports = {
   ORDER_SOURCE,
+  EMAIL,
   ApiError,
   siteUrl,
   json,

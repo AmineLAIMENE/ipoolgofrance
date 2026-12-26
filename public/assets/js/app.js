@@ -20,7 +20,8 @@
     payment: 'ipoolgo.paiement',
     cookies: 'ipoolgo.cookies'
   };
-  var API = '/.netlify/functions/';
+  var PAYMENT_API = '/api/create-payment';
+  var STATUS_API = '/.netlify/functions/check-payment';
   var NBSP = '\u00a0';
 
   // ------------------------------------------------------------------ outils
@@ -48,6 +49,11 @@
     } catch (error) {
       // Stockage indisponible (navigation privée stricte) : le site reste utilisable.
     }
+  }
+
+  function forgetPayment() {
+    write('sessionStorage', KEYS.payment, null);
+    write('localStorage', KEYS.payment, null);
   }
 
   function readJson(storage, key) {
@@ -386,12 +392,14 @@
 
   var FIELDS = ['prenom', 'nom', 'email', 'telephone', 'adresse', 'codePostal', 'ville'];
   var LIMITS = { nom: 50, prenom: 50, email: 100, telephone: 20, adresse: 120, codePostal: 5, ville: 50 };
-  var EMAIL = /^[^\s@<>"']+@[^\s@<>"']+\.[a-z]{2,}$/i;
+  // Même règle que netlify/lib/shared.js : Stripe et Brevo refusent les accents.
+  var EMAIL = /^[a-z0-9!#$%&*+\/=?^_`{|}~-]+(\.[a-z0-9!#$%&*+\/=?^_`{|}~-]+)*@([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/i;
   var PHONE = /^\+?[0-9]{9,15}$/;
 
   function fieldError(name, value, mode) {
     if (!value) return 'Ce champ est obligatoire.';
     if (value.length > LIMITS[name]) return LIMITS[name] + ' caractères maximum.';
+    if (name === 'email' && /[^\x00-\x7f]/.test(value)) return 'L’adresse e-mail ne doit contenir ni accent ni caractère spécial.';
     if (name === 'email' && !EMAIL.test(value)) return 'Vérifiez l’adresse e-mail, par exemple prenom@exemple.fr.';
     if (name === 'telephone' && !PHONE.test(value.replace(/[\s.()-]/g, ''))) {
       return 'Indiquez un numéro à 10 chiffres, par exemple 06 12 34 56 78.';
@@ -549,7 +557,7 @@
       save();
       setSending(true);
 
-      fetch(API + 'create-payment', {
+      fetch(PAYMENT_API, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -559,6 +567,8 @@
           montant: quote.total,
           cgv: true,
           client: customer,
+          // Page de paiement déjà ouverte par ce navigateur : le serveur la ferme avant d'en créer une autre.
+          precedent: read('localStorage', KEYS.payment) || read('sessionStorage', KEYS.payment) || '',
           site_web: form.elements.site_web ? form.elements.site_web.value : ''
         })
       })
@@ -590,7 +600,12 @@
           }
           setSending(false);
           if (body.champs && typeof body.champs === 'object') showErrors(body.champs);
-          if (result.status === 409) {
+          if (body.error === 'deja_commandee') {
+            forgetPayment();
+            showMessage(body.message);
+          } else if (result.status === 429) {
+            showMessage('Trop de tentatives en peu de temps. Patientez une minute puis relancez le paiement. Rien n’a été débité.');
+          } else if (result.status === 409) {
             showMessage('Le prix affiché n’était plus à jour. Rechargez la page, vérifiez le total puis relancez le paiement.');
           } else {
             showMessage(body.message || 'Le paiement n’a pas pu démarrer. Réessayez dans quelques minutes ou appelez-nous au 07\u00a080\u00a080\u00a067\u00a064.');
@@ -646,11 +661,6 @@
       });
     }
 
-    function forgetPayment() {
-      write('sessionStorage', KEYS.payment, null);
-      write('localStorage', KEYS.payment, null);
-    }
-
     function handle(result) {
       var status = result.status;
       var order = result.commande || {};
@@ -686,7 +696,7 @@
     function check() {
       clearTimeout(timer);
       attempts += 1;
-      fetch(API + 'check-payment?id=' + encodeURIComponent(paymentId), { headers: { Accept: 'application/json' } })
+      fetch(STATUS_API + '?id=' + encodeURIComponent(paymentId), { headers: { Accept: 'application/json' } })
         .then(function (response) {
           if (response.status === 400 || response.status === 404) {
             forgetPayment();

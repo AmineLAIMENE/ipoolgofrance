@@ -1,14 +1,16 @@
 'use strict';
 
-// POST /.netlify/functions/create-payment
+// POST /api/create-payment (netlify/functions/create-payment.mjs)
 // Valide la commande, recalcule le prix depuis le catalogue puis crée la session de paiement Stripe Checkout.
 // Le montant envoyé par le navigateur ne sert qu'à détecter un prix affiché périmé ou falsifié.
 
 const catalog = require('../../public/assets/js/catalog.js');
 const crypto = require('crypto');
-const { ORDER_SOURCE, siteUrl, json, header, rawBody, isAllowedOrigin, stripe } = require('../lib/shared.js');
+const { ORDER_SOURCE, EMAIL, siteUrl, json, header, rawBody, isAllowedOrigin, isPaymentId, stripe, readSession, toPayment } = require('./shared.js');
 
 const MAX_BODY_BYTES = 4096;
+// Durée de vie de la page de paiement (Stripe : 30 minutes au moins, 24 heures par défaut).
+const CHECKOUT_MINUTES = 60;
 // Référence courte donnée au client (IPG-AAMMJJ-XXXXX), sans caractère ambigu.
 const REFERENCE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -35,7 +37,6 @@ const FIELDS = {
   ville: ['ville', 50]
 };
 
-const EMAIL = /^[^\s@<>"']+@[^\s@<>"']+\.[a-z]{2,}$/i;
 const PHONE = /^\+?[0-9]{9,15}$/;
 const POSTAL_CODE = /^[0-9]{5}$/;
 
@@ -58,7 +59,9 @@ function validateCustomer(input, mode) {
   }
 
   if (!errors.email && !EMAIL.test(customer.email)) {
-    errors.email = 'Adresse e-mail invalide.';
+    errors.email = /[^\x00-\x7f]/.test(customer.email)
+      ? 'L’adresse e-mail ne doit contenir ni accent ni caractère spécial.'
+      : 'Adresse e-mail invalide.';
   }
 
   if (!errors.telephone) {
@@ -76,6 +79,31 @@ function validateCustomer(input, mode) {
   }
 
   return { customer, errors };
+}
+
+// Page de paiement ouverte juste avant par le même navigateur : elle est fermée, pour que le client
+// ne puisse pas payer deux fois. Renvoie la référence si cette commande est déjà payée, sinon null.
+// Un échec ici ne bloque jamais la nouvelle commande.
+async function closePrevious(id) {
+  if (!isPaymentId(id)) return null;
+  try {
+    let payment = toPayment(await readSession(id));
+    if (payment.metadata.source !== ORDER_SOURCE) return null;
+    if (payment.status === 'open') {
+      try {
+        await stripe('POST', `/checkout/sessions/${id}/expire`);
+        return null;
+      } catch (error) {
+        // Refus possible si le client vient de payer : l'état est relu.
+        payment = toPayment(await readSession(id));
+      }
+    }
+    const placed = ['paid', 'pending'].includes(payment.status) && !payment.refunded;
+    return placed ? payment.metadata.reference || payment.id : null;
+  } catch (error) {
+    console.warn('create-payment : session précédente non vérifiée,', error.message);
+    return null;
+  }
 }
 
 exports.handler = async function handler(event) {
@@ -138,6 +166,14 @@ exports.handler = async function handler(event) {
     return json(400, { error: 'champs_invalides', message: 'Certains champs sont à corriger.', champs: errors });
   }
 
+  const alreadyPlaced = await closePrevious(input.precedent);
+  if (alreadyPlaced) {
+    return json(409, {
+      error: 'deja_commandee',
+      message: `Votre commande ${alreadyPlaced} est déjà enregistrée, la confirmation arrive par e-mail. Pour commander une autre piscine, relancez le paiement.`
+    });
+  }
+
   const now = new Date();
   const reference = orderReference(now);
   const metadata = {
@@ -175,6 +211,7 @@ exports.handler = async function handler(event) {
     line_items: lineItems,
     customer_email: customer.email,
     client_reference_id: reference,
+    expires_at: Math.floor(now.getTime() / 1000) + CHECKOUT_MINUTES * 60,
     success_url: `${site}/merci.html?session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${site}/commande.html?${back.toString()}`,
     metadata,

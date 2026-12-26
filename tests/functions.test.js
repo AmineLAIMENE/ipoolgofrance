@@ -8,10 +8,10 @@ const assert = require('node:assert/strict');
 const crypto = require('crypto');
 
 const catalog = require('../public/assets/js/catalog.js');
-const createPayment = require('../netlify/functions/create-payment.js').handler;
+const createPayment = require('../netlify/lib/create-payment.js').handler;
 const checkPayment = require('../netlify/functions/check-payment.js').handler;
 const webhook = require('../netlify/functions/webhook.js').handler;
-const adminOrders = require('../netlify/functions/admin-orders.js').handler;
+const adminOrders = require('../netlify/lib/admin-orders.js').handler;
 
 const realFetch = global.fetch;
 const realConsole = { error: console.error, warn: console.warn };
@@ -611,7 +611,7 @@ test('check-payment : paiement confirmé, les e-mails partent une seule fois san
   stripeAndBrevo(paidSession());
   assert.equal((await checkPayment(get(SESSION_ID))).statusCode, 200);
   assert.equal(brevoCalls().length, 2);
-  const mark = calls.find((call) => call.method === 'POST' && call.url.startsWith(STRIPE));
+  const mark = calls[calls.length - 1];
   assert.equal(mark.url, `${STRIPE}/payment_intents/pi_3QabcDEF`);
   assert.ok(mark.body['metadata[mail_vendeur]']);
   assert.ok(mark.body['metadata[mail_client]']);
@@ -627,7 +627,11 @@ test('check-payment : envoi Brevo en échec, la page reçoit quand même le stat
   const response = await checkPayment(get(SESSION_ID));
   assert.equal(response.statusCode, 200);
   assert.equal(JSON.parse(response.body).status, 'paid');
-  assert.equal(calls.filter((call) => call.method === 'POST' && call.url.startsWith(STRIPE)).length, 0);
+  const mark = calls[calls.length - 1];
+  assert.equal(mark.url, `${STRIPE}/payment_intents/pi_3QabcDEF`);
+  assert.equal(mark.body['metadata[mail_vendeur]'], undefined, 'aucun envoi noté');
+  assert.equal(mark.body['metadata[mail_client]'], undefined, 'aucun envoi noté');
+  assert.match(mark.body['metadata[mail_envoi]'], /^libre-/, 'réservation levée');
 });
 
 test('check-payment : paiement non confirmé, aucun e-mail', async () => {
@@ -774,9 +778,11 @@ test('admin : liste refusée sans jeton, avec un jeton forgé, expiré ou signé
 test('admin : liste des commandes lue dans Stripe, autres sources écartées, statuts et client', withAdmin(async () => {
   const token = await adminToken();
   const other = paidSession({ id: 'cs_test_autre', metadata: { source: 'autre-site.fr', reference: 'X' } });
-  const refunded = paidSession({ id: 'cs_test_rembourse', created: 1795000000 }, {}, { amount_refunded: 100 });
+  const refunded = paidSession({ id: 'cs_test_rembourse', created: 1795000000 }, {}, { amount_refunded: TOTAL * 100 });
   const pending = paidSession({ id: 'cs_test_attente', created: 1795000100, payment_status: 'unpaid' });
   mockFetch((call) => {
+    // Recherche Stripe en panne : la liste vient des sessions, page par page.
+    if (call.url.startsWith(`${STRIPE}/payment_intents/search?`)) return reply(500, {});
     assert.ok(call.url.startsWith(`${STRIPE}/checkout/sessions?`));
     const query = new URL(call.url).searchParams;
     assert.equal(query.get('status'), 'complete');
@@ -790,7 +796,7 @@ test('admin : liste des commandes lue dans Stripe, autres sources écartées, st
   assert.equal(response.headers['Cache-Control'], 'no-store');
   const body = JSON.parse(response.body);
   assert.equal(body.tronque, false);
-  assert.deepEqual(body.commandes.map((c) => c.statut), ['payee', 'remboursee', 'en_attente']);
+  assert.deepEqual(body.commandes.map((c) => c.statut), ['payee', 'en_attente', 'remboursee']);
   const first = body.commandes[0];
   assert.equal(first.reference, 'IPG-261119-ABCDE');
   assert.equal(first.date, new Date(1795099235 * 1000).toISOString());
@@ -807,4 +813,263 @@ test('admin : Stripe indisponible -> 502 sans détail', withAdmin(async () => {
   const response = await adminOrders(adminGet(token));
   assert.equal(response.statusCode, 502);
   assert.ok(!response.body.includes('boom'));
+}));
+
+// ------------------------------------------------------------------ corrections de sécurité du 27/12/2026
+
+// Faux Stripe qui garde l'état d'un paiement et applique les clés d'idempotence comme le vrai.
+function statefulStripe(session, brevo) {
+  const keys = new Map();
+  const mails = [];
+  mockFetch(async (call) => {
+    if (call.url === BREVO) {
+      const status = brevo ? await brevo(call, mails) : 201;
+      if (typeof status !== 'number') return status;
+      if (status === 201) mails.push(call.body);
+      return reply(status, status === 201 ? { messageId: '<id>' } : { code: 'internal', message: 'panne' });
+    }
+    if (call.method === 'GET') return reply(200, JSON.parse(JSON.stringify(session)));
+    const key = call.headers['Idempotency-Key'];
+    const params = JSON.stringify(call.body);
+    if (key && keys.has(key) && keys.get(key) !== params) {
+      return reply(400, { error: { type: 'idempotency_error', message: 'Keys for idempotent requests can only be used with the same parameters' } });
+    }
+    if (key) keys.set(key, params);
+    for (const [name, value] of Object.entries(call.body)) session.payment_intent.metadata[/\[(\w+)\]/.exec(name)[1]] = value;
+    return reply(200, { id: 'pi_3QabcDEF', metadata: Object.assign({}, session.payment_intent.metadata) });
+  });
+  return mails;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/;
+
+test('C2 : paiement et administration limités par IP, servis seulement sous /api/', async () => {
+  for (const [name, max] of [['create-payment', 10], ['admin-orders', 20]]) {
+    const { default: run, config } = await import(`../netlify/functions/${name}.mjs`);
+    assert.equal(config.path, `/api/${name}`);
+    assert.deepEqual(config.rateLimit.aggregateBy, ['ip', 'domain']);
+    assert.ok(config.rateLimit.windowLimit <= max && config.rateLimit.windowSize === 60);
+    assert.equal(typeof run, 'function');
+  }
+});
+
+test('C2 : la fonction à la norme Web transmet corps, en-têtes et statut', async () => {
+  const { default: run } = await import('../netlify/functions/create-payment.mjs');
+  mockFetch(created);
+  const headers = { 'content-type': 'application/json', origin: 'https://ipoolgofrance.fr' };
+  const ok = await run(new Request('https://ipoolgofrance.fr/api/create-payment', { method: 'POST', headers, body: JSON.stringify(order()) }));
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get('cache-control'), 'no-store');
+  assert.equal((await ok.json()).paymentId, SESSION_ID);
+  const refused = await run(new Request('https://ipoolgofrance.fr/api/create-payment', { method: 'POST', headers: { origin: 'https://pirate.example' }, body: '{}' }));
+  assert.equal(refused.status, 403);
+  assert.equal((await run(new Request('https://ipoolgofrance.fr/api/create-payment'))).status, 405);
+});
+
+test('C5 : webhook et page merci au même moment, un seul e-mail vendeur et un seul e-mail client', async () => {
+  const mails = statefulStripe(paidSession(), async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    return 201;
+  });
+  const [page, hooked] = await Promise.all([checkPayment(get(SESSION_ID)), webhook(hook(stripeEvent(SESSION_ID)))]);
+  assert.equal(page.statusCode, 200);
+  assert.equal(hooked.statusCode, 200);
+  assert.deepEqual(mails.map((mail) => mail.to[0].email).sort(), ['camille.martin@example.com', 'vendeur@example.com']);
+});
+
+test('C5 : réservation récente respectée, réservation abandonnée reprise', async () => {
+  let mails = statefulStripe(paidSession({}, { mail_envoi: `${Date.now() - 5000}-abcdef` }));
+  assert.equal((await checkPayment(get(SESSION_ID))).statusCode, 200);
+  assert.equal(mails.length, 0, 'un autre appel envoie');
+
+  mails = statefulStripe(paidSession({}, { mail_envoi: `${Date.now() - 3 * 60 * 1000}-abcdef` }));
+  await checkPayment(get(SESSION_ID));
+  assert.equal(mails.length, 2, 'fonction interrompue : l’envoi est repris');
+});
+
+test('C5 : après un échec Brevo, l’appel suivant réessaie tout de suite avec une nouvelle clé', async () => {
+  let broken = true;
+  const session = paidSession();
+  const mails = statefulStripe(session, () => (broken ? 500 : 201));
+  assert.equal((await webhook(hook(stripeEvent(SESSION_ID)))).statusCode, 500);
+  const first = brevoCalls().map((call) => call.body.headers.idempotencyKey);
+  broken = false;
+  assert.equal((await webhook(hook(stripeEvent(SESSION_ID)))).statusCode, 200);
+  assert.equal(mails.length, 2);
+  const second = brevoCalls().slice(2).map((call) => call.body.headers.idempotencyKey);
+  first.concat(second).forEach((key) => assert.match(key, UUID));
+  assert.equal(new Set(first.concat(second)).size, 4);
+});
+
+test('C5 : réponse de Brevo perdue, la même clé repart et « déjà reçu » compte comme envoyé', async () => {
+  const session = paidSession();
+  statefulStripe(session, () => { throw new Error('délai dépassé'); });
+  assert.equal((await webhook(hook(stripeEvent(SESSION_ID)))).statusCode, 500);
+  const first = brevoCalls().map((call) => call.body.headers.idempotencyKey);
+  statefulStripe(session, () => reply(400, { code: 'duplicate_parameter', message: 'idempotencyKey already used' }));
+  assert.equal((await webhook(hook(stripeEvent(SESSION_ID)))).statusCode, 200);
+  assert.deepEqual(brevoCalls().map((call) => call.body.headers.idempotencyKey), first);
+  assert.ok(session.payment_intent.metadata.mail_vendeur && session.payment_intent.metadata.mail_client);
+});
+
+test('C6 : la page de paiement expire au bout d’une heure', async () => {
+  mockFetch(created);
+  await createPayment(post(order()));
+  const minutes = (Number(calls[0].body.expires_at) - Date.now() / 1000) / 60;
+  assert.ok(minutes > 58 && minutes <= 60, `${minutes} minutes`);
+});
+
+test('C6 : la page de paiement précédente est fermée avant d’en ouvrir une autre', async () => {
+  const previous = 'cs_live_precedente1234567890';
+  mockFetch((call) => {
+    if (call.method === 'GET') return reply(200, paidSession({ id: previous, status: 'open', payment_status: 'unpaid', payment_intent: null }));
+    if (call.url.endsWith('/expire')) return reply(200, { id: previous, status: 'expired' });
+    return created();
+  });
+  assert.equal((await createPayment(post(order({ precedent: previous })))).statusCode, 200);
+  assert.deepEqual(calls.map((call) => call.url.replace(STRIPE, '').split('?')[0]), [
+    `/checkout/sessions/${previous}`, `/checkout/sessions/${previous}/expire`, '/checkout/sessions'
+  ]);
+});
+
+test('C6 : commande précédente déjà payée, pas de second paiement', async () => {
+  // Payée avant l'appel, puis payée pendant la fermeture de la page.
+  for (const states of [['complete'], ['open', 'complete']]) {
+    mockFetch((call) => {
+      if (call.url.endsWith('/expire')) return reply(400, { error: { type: 'invalid_request_error' } });
+      if (call.method !== 'GET') return created();
+      const status = states.length > 1 ? states.shift() : states[0];
+      return reply(200, paidSession({ status, payment_status: status === 'complete' ? 'paid' : 'unpaid' }));
+    });
+    const response = await createPayment(post(order({ precedent: SESSION_ID })));
+    assert.equal(response.statusCode, 409);
+    const body = JSON.parse(response.body);
+    assert.equal(body.error, 'deja_commandee');
+    assert.ok(body.message.includes('IPG-261119-ABCDE'));
+    assert.ok(!calls.some((call) => call.url === `${STRIPE}/checkout/sessions`), 'aucune session créée');
+  }
+});
+
+test('C6 : session précédente illisible, étrangère ou expirée, la commande continue', async () => {
+  const cases = [
+    () => reply(503, {}),
+    () => reply(404, { error: { code: 'resource_missing' } }),
+    () => reply(200, paidSession({ metadata: { source: 'autre-site.fr' } })),
+    () => reply(200, paidSession({ status: 'expired', payment_status: 'unpaid' })),
+    () => reply(200, paidSession({}, {}, { amount_refunded: TOTAL * 100 }))
+  ];
+  for (const read of cases) {
+    mockFetch((call) => (call.method === 'GET' ? read() : created()));
+    assert.equal((await createPayment(post(order({ precedent: SESSION_ID })))).statusCode, 200);
+    assert.ok(!calls.some((call) => call.url.endsWith('/expire')));
+  }
+  for (const precedent of ['cs_live_x/../y', 42, { $ne: 1 }, null]) {
+    mockFetch(created);
+    assert.equal((await createPayment(post(order({ precedent })))).statusCode, 200);
+    assert.equal(calls.length, 1, 'identifiant malformé : aucun appel');
+  }
+});
+
+// Faux Stripe pour l'administration : sessions récentes et recherche de paiements.
+function adminStripe(sessions, search) {
+  mockFetch((call) => {
+    const url = new URL(call.url);
+    if (url.pathname === '/v1/checkout/sessions') return reply(200, { data: sessions, has_more: true });
+    if (url.pathname === '/v1/payment_intents/search') return search(url.searchParams);
+    throw new Error(`URL inattendue : ${call.url}`);
+  });
+}
+
+async function adminList() {
+  const response = await adminOrders(adminGet(await adminToken()));
+  assert.equal(response.statusCode, 200);
+  return JSON.parse(response.body);
+}
+
+function sessionAt(reference, created, intentId, charge) {
+  const session = paidSession({ created }, {}, charge);
+  session.metadata = Object.assign({}, session.metadata, { reference });
+  session.payment_intent.id = intentId;
+  return session;
+}
+
+const noMatch = () => reply(200, { data: [], has_more: false });
+
+test('C6 : l’administration signale deux commandes payées par la même adresse en 48 h', withAdmin(async () => {
+  adminStripe([sessionAt('IPG-C', 1797000000, 'pi_c'), sessionAt('IPG-B', 1796000000 + 3600, 'pi_b'), sessionAt('IPG-A', 1796000000, 'pi_a')], noMatch);
+  const { commandes } = await adminList();
+  assert.deepEqual(commandes.map((item) => [item.reference, item.doublon]), [['IPG-C', undefined], ['IPG-B', 'IPG-A'], ['IPG-A', undefined]]);
+}));
+
+test('C8 : la session d’administration dure deux heures', withAdmin(async () => {
+  const response = await adminOrders(adminLogin('admin', 'mot-de-passe-solide'));
+  const hours = (Date.parse(JSON.parse(response.body).expire) - Date.now()) / 3600000;
+  assert.ok(hours > 1.9 && hours <= 2, `${hours} heures`);
+}));
+
+test('C10 : Node.js 24 pour le build et les fonctions', () => {
+  const toml = require('fs').readFileSync(require('path').join(__dirname, '..', 'netlify.toml'), 'utf8');
+  assert.match(toml, /^  NODE_VERSION = "24"$/m);
+});
+
+test('B1 : remboursement partiel, la commande reste payée et ses e-mails partent', async () => {
+  const mails = statefulStripe(paidSession({}, {}, { amount_refunded: 5000 }));
+  assert.equal((await webhook(hook(stripeEvent(SESSION_ID)))).statusCode, 200);
+  assert.equal(mails.length, 2);
+});
+
+test('B1 : l’administration distingue payée, remboursée en partie, remboursée et contestée', withAdmin(async () => {
+  adminStripe([
+    sessionAt('IPG-4', 1796000004, 'pi_4'),
+    sessionAt('IPG-3', 1796000003, 'pi_3', { amount_refunded: 5000 }),
+    sessionAt('IPG-2', 1796000002, 'pi_2', { amount_refunded: TOTAL * 100 }),
+    sessionAt('IPG-1', 1796000001, 'pi_1', { disputed: true })
+  ], noMatch);
+  const { commandes } = await adminList();
+  assert.deepEqual(commandes.map((item) => [item.statut, item.rembourse]), [
+    ['payee', '0.00'], ['remboursee_partiel', '50.00'], ['remboursee', catalog.formatAmount(TOTAL)], ['contestee', '0.00']
+  ]);
+}));
+
+test('B2 : e-mail avec accent refusé avec un message clair, même règle dans le navigateur', async () => {
+  for (const email of ['éric@exemple.fr', 'eric@éxemple.fr', 'eric..b@exemple.fr', '.eric@exemple.fr', 'eric@-exemple.fr', 'eric@exemple']) {
+    const response = await createPayment(post(order({ client: Object.assign({}, CUSTOMER, { email }) })));
+    assert.equal(response.statusCode, 400, email);
+    const message = JSON.parse(response.body).champs.email;
+    if (/[^\x00-\x7f]/.test(email)) assert.match(message, /ni accent/, email);
+  }
+  assert.equal(calls.length, 0);
+
+  mockFetch(created);
+  for (const email of ['eric.b+piscine@sous.exemple-pro.fr', 'E_ric@exemple.museum']) {
+    assert.equal((await createPayment(post(order({ client: Object.assign({}, CUSTOMER, { email }) })))).statusCode, 200, email);
+  }
+  const app = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'assets', 'js', 'app.js'), 'utf8');
+  assert.ok(app.includes(`var EMAIL = ${require('../netlify/lib/shared.js').EMAIL};`), 'même règle dans app.js');
+});
+
+test('B3 : commandes anciennes retrouvées par la recherche, sans doublon', withAdmin(async () => {
+  const intent = (reference, created, id, change) => Object.assign({
+    id, created, status: 'succeeded', amount: TOTAL * 100, currency: 'eur',
+    metadata: Object.assign({}, paidSession().metadata, { reference }), latest_charge: { amount_refunded: 0, disputed: false }
+  }, change);
+  adminStripe([sessionAt('IPG-RECENTE', 1796000000, 'pi_recent')], (params) => {
+    assert.equal(params.get('query'), "metadata['source']:'ipoolgofrance.fr'");
+    return params.get('page') === 'suite'
+      ? reply(200, { data: [intent('IPG-ANCIENNE', 1700000000, 'pi_ancien')], has_more: false })
+      : reply(200, {
+        data: [
+          intent('IPG-RECENTE', 1796000000, 'pi_recent'),
+          intent('IPG-ABANDON', 1795000000, 'pi_abandon', { status: 'requires_payment_method' }),
+          intent('AUTRE', 1794000000, 'pi_autre', { metadata: { source: 'autre-site.fr' } })
+        ],
+        has_more: true,
+        next_page: 'suite'
+      });
+  });
+  const { commandes, tronque } = await adminList();
+  assert.deepEqual(commandes.map((item) => [item.reference, item.statut, item.montant]), [
+    ['IPG-RECENTE', 'payee', catalog.formatAmount(TOTAL)], ['IPG-ANCIENNE', 'payee', catalog.formatAmount(TOTAL)]
+  ]);
+  assert.equal(tronque, false);
 }));

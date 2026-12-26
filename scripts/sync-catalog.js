@@ -12,6 +12,7 @@
  *   node scripts/sync-catalog.js --check   signale les fichiers désynchronisés (code de sortie 1)
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const catalog = require('../public/assets/js/catalog.js');
@@ -268,6 +269,15 @@ function syncRegions(text) {
   });
 }
 
+// Cloudflare et les navigateurs gardent scripts et styles plusieurs heures : une empreinte du contenu
+// dans l'adresse fait charger la nouvelle version dès qu'une page est rouverte.
+function syncAssets(html) {
+  return html.replace(/((?:src|href)=")(\/assets\/(?:js|css)\/[\w-]+\.(?:js|css))(?:\?v=[0-9a-f]+)?"/g, (whole, open, url) => {
+    const hash = crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, url))).digest('hex').slice(0, 10);
+    return `${open}${url}?v=${hash}"`;
+  });
+}
+
 function syncHtml(html) {
   const values = catalogValues();
   let next = syncRegions(html);
@@ -373,7 +383,9 @@ function renderLlmsPrices() {
 
 function main() {
   const check = process.argv.includes('--check');
-  const files = PAGES.map((name) => [name, syncHtml]).concat([
+  const files = PAGES.map((name) => [name, (html) => syncAssets(syncHtml(html))]).concat(
+    fs.readdirSync(ROOT).filter((name) => name.endsWith('.html') && !PAGES.includes(name)).map((name) => [name, syncAssets]),
+    [
     ['llms.txt', syncRegions],
     ['google-shopping.xml', renderFeed]
   ]);
@@ -399,4 +411,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { syncHtml, syncRegions, renderFeed };
+module.exports = { syncAssets, syncHtml, syncRegions, renderFeed };
