@@ -5,7 +5,7 @@
 
 const STRIPE_API = 'https://api.stripe.com/v1';
 const BREVO_API = 'https://api.brevo.com/v3/smtp/email';
-const DEFAULT_SITE_URL = require('../../assets/js/catalog.js').SITE_URL;
+const DEFAULT_SITE_URL = require('../../public/assets/js/catalog.js').SITE_URL;
 const ORDER_SOURCE = 'ipoolgofrance.fr';
 // Le webhook enchaîne trois appels (Stripe, Brevo, Stripe) : ils doivent tenir
 // dans les 10 secondes accordées à une fonction Netlify.

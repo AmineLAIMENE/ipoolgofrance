@@ -3,7 +3,7 @@
 // Contenu des deux e-mails envoyés par le webhook une fois le paiement confirmé.
 // Toutes les valeurs saisies par le client sont échappées avant d'entrer dans le HTML.
 
-const catalog = require('../../assets/js/catalog.js');
+const catalog = require('../../public/assets/js/catalog.js');
 const { escapeHtml, siteUrl } = require('./shared.js');
 
 const SUPPORT_EMAIL = 'contact@gigifrance.fr';

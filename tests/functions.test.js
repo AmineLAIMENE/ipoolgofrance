@@ -7,7 +7,7 @@ const { test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('crypto');
 
-const catalog = require('../assets/js/catalog.js');
+const catalog = require('../public/assets/js/catalog.js');
 const createPayment = require('../netlify/functions/create-payment.js').handler;
 const checkPayment = require('../netlify/functions/check-payment.js').handler;
 const webhook = require('../netlify/functions/webhook.js').handler;

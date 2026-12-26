@@ -14,9 +14,9 @@
 
 const fs = require('fs');
 const path = require('path');
-const catalog = require('../assets/js/catalog.js');
+const catalog = require('../public/assets/js/catalog.js');
 
-const ROOT = path.join(__dirname, '..');
+const ROOT = path.join(__dirname, '..', 'public');
 const SITE = catalog.SITE_URL;
 const PAGES = [
   'index.html',

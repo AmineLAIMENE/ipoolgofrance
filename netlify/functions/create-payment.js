@@ -4,7 +4,7 @@
 // Valide la commande, recalcule le prix depuis le catalogue puis crée la session de paiement Stripe Checkout.
 // Le montant envoyé par le navigateur ne sert qu'à détecter un prix affiché périmé ou falsifié.
 
-const catalog = require('../../assets/js/catalog.js');
+const catalog = require('../../public/assets/js/catalog.js');
 const crypto = require('crypto');
 const { ORDER_SOURCE, siteUrl, json, header, rawBody, isAllowedOrigin, stripe } = require('../lib/shared.js');
 

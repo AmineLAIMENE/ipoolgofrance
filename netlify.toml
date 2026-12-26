@@ -1,8 +1,9 @@
 # iPoolGo France : site statique + Netlify Functions (Stripe, Brevo).
 # Les clés se règlent dans Netlify (Site configuration > Environment variables), jamais ici.
 
+# Seul le dossier public/ est servi : le code des fonctions, les tests et les scripts n'y sont pas.
 [build]
-  publish = "."
+  publish = "public"
   functions = "netlify/functions"
 
 [build.environment]
@@ -129,55 +130,6 @@
   from = "/en"
   to = "/"
   status = 301
-  force = true
-
-# Fichiers du dépôt qui n'ont pas à être servis au public.
-[[redirects]]
-  from = "/netlify/*"
-  to = "/404.html"
-  status = 404
-  force = true
-
-[[redirects]]
-  from = "/tests/*"
-  to = "/404.html"
-  status = 404
-  force = true
-
-[[redirects]]
-  from = "/scripts/*"
-  to = "/404.html"
-  status = 404
-  force = true
-
-[[redirects]]
-  from = "/netlify.toml"
-  to = "/404.html"
-  status = 404
-  force = true
-
-[[redirects]]
-  from = "/package.json"
-  to = "/404.html"
-  status = 404
-  force = true
-
-[[redirects]]
-  from = "/README.md"
-  to = "/404.html"
-  status = 404
-  force = true
-
-[[redirects]]
-  from = "/.env.example"
-  to = "/404.html"
-  status = 404
-  force = true
-
-[[redirects]]
-  from = "/.gitignore"
-  to = "/404.html"
-  status = 404
   force = true
 
 # ------------------------------------------------------------ en-têtes

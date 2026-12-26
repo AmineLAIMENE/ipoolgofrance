@@ -11,11 +11,13 @@ const http = require('node:http');
 const path = require('node:path');
 const { builtinModules } = require('node:module');
 
-const catalog = require('../assets/js/catalog.js');
+const catalog = require('../public/assets/js/catalog.js');
 const sync = require('../scripts/sync-catalog.js');
 const indexnow = require('../scripts/ping-indexnow.js');
 
 const ROOT = path.join(__dirname, '..');
+// Dossier publié par Netlify ; les noms de fichiers du site sont relatifs à lui.
+const PUBLIC = path.join(ROOT, 'public');
 const SITE = 'https://ipoolgofrance.fr';
 const PAGES = [
   'index.html',
@@ -37,8 +39,9 @@ const pageUrl = (file) =>
 const fileOf = (pathname) => (pathname === '/' ? 'index.html' : /\.[a-z]+$/.test(pathname) ? pathname.slice(1) : `${pathname.slice(1)}.html`);
 const SIZE_COUNT = catalog.MODEL_IDS.reduce((sum, id) => sum + catalog.MODELS[id].sizes.length, 0);
 
-const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8');
-const exists = (file) => fs.existsSync(path.join(ROOT, file));
+const locate = (file) => path.join(fs.existsSync(path.join(PUBLIC, file)) ? PUBLIC : ROOT, file);
+const read = (file) => fs.readFileSync(locate(file), 'utf8');
+const exists = (file) => fs.existsSync(path.join(PUBLIC, file));
 const html = Object.fromEntries(ALL_HTML.map((file) => [file, exists(file) ? read(file) : '']));
 
 function all(text, pattern) {
@@ -651,8 +654,8 @@ test('serveur local : les pages et leurs ressources répondent en 200', async ()
   const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.xml': 'application/xml', '.txt': 'text/plain', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.png': 'image/png', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.ico': 'image/x-icon' };
   const server = http.createServer((request, response) => {
     const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
-    const file = path.join(ROOT, path.normalize(pathname === '/' ? '/index.html' : pathname));
-    if (!file.startsWith(ROOT) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    const file = path.join(PUBLIC, path.normalize(pathname === '/' ? '/index.html' : pathname));
+    if (!file.startsWith(PUBLIC) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
       response.writeHead(404).end();
       return;
     }
@@ -696,4 +699,11 @@ test('administration : page noindex, hors sitemap, sans analytics ni script en l
   assert.ok(!read('sitemap.xml').includes('admin'), 'absente du sitemap');
   const toml = read('netlify.toml');
   assert.match(toml, /for = "\/admin\*"\n  \[headers\.values\]\n    X-Robots-Tag = "noindex, nofollow"\n    Cache-Control = "no-store"/);
+});
+
+test('publication : seul public/ est servi, sans code serveur, test, script ni configuration', () => {
+  assert.match(read('netlify.toml'), /^  publish = "public"$/m);
+  const served = repoFiles(PUBLIC).map((file) => path.relative('public', file));
+  const allowed = /^([a-z0-9-]+\.html|assets\/(css|js|fonts|images)\/[\w.-]+|[a-f0-9]{32}\.txt|favicon\.ico|(google-shopping|sitemap)\.xml|(llms|robots)\.txt)$/;
+  assert.deepEqual(served.filter((file) => !allowed.test(file)), []);
 });
